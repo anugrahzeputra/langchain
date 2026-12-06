@@ -112,12 +112,15 @@ from langchain_core.output_parsers.openai_tools import (
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import (
     Runnable,
-    RunnableGenerator,
+    RunnableConfig,
     RunnableLambda,
     RunnableMap,
     RunnablePassthrough,
+    RunnableSerializable,
 )
 from langchain_core.runnables.config import run_in_executor
+from langchain_core.runnables.graph import Graph
+from langchain_core.runnables.utils import ConfigurableFieldSpec
 from langchain_core.tools import BaseTool
 from langchain_core.tools.base import _stringify
 from langchain_core.utils import get_pydantic_field_names
@@ -150,10 +153,13 @@ from pydantic import (
     model_validator,
 )
 from pydantic.v1 import BaseModel as BaseModelV1
+from typing_extensions import override
 
 from langchain_openai._version import __version__
 from langchain_openai.chat_models._client_utils import (
+    _aenter_stream_with_open_timeout,
     _astream_with_chunk_timeout,
+    _await_stream_open,
     _build_proxied_async_httpx_client,
     _build_proxied_sync_httpx_client,
     _float_env,
@@ -1150,6 +1156,13 @@ class BaseChatOpenAI(BaseChatModel):
     Applies to async invocations only (`astream`, `ainvoke` with streaming,
     etc.). Sync streaming (`stream`) is not affected.
 
+    Opening the stream (waiting for response headers) gets a single timeout
+    that includes all SDK retries and delays between attempts. If that budget
+    expires, even during a retry delay after a rate limit, the call raises
+    `StreamChunkTimeoutError` with `chunks_received=0` rather than an SDK error
+    such as `openai.RateLimitError`. The first chunk and each subsequent chunk
+    get their own timeout once the stream is open.
+
     Fires between content chunks yielded by the openai SDK's streaming iterator
     (i.e., each call to `__anext__` on the response). Crucially, this is
     **not** the same as httpx's `timeout.read`:
@@ -1830,18 +1843,22 @@ class BaseChatOpenAI(BaseChatModel):
         base_generation_info: dict = {}
         try:
             if self.include_response_headers or self._uses_gateway:
-                raw_context_manager = (
-                    await self.root_async_client.with_raw_response.responses.create(
+                raw_context_manager = await _await_stream_open(
+                    self.root_async_client.with_raw_response.responses.create(
                         **payload
-                    )
+                    ),
+                    self.stream_chunk_timeout,
+                    model_name=self.model_name,
                 )
                 context_manager = raw_context_manager.parse()
                 if self.include_response_headers:
                     headers = {"headers": dict(raw_context_manager.headers)}
                 _add_gateway_metadata(base_generation_info, raw_context_manager)
             else:
-                context_manager = await self.root_async_client.responses.create(
-                    **payload
+                context_manager = await _await_stream_open(
+                    self.root_async_client.responses.create(**payload),
+                    self.stream_chunk_timeout,
+                    model_name=self.model_name,
                 )
             original_schema_obj = kwargs.get("response_format")
 
@@ -2261,18 +2278,28 @@ class BaseChatOpenAI(BaseChatModel):
                 response_stream = self.root_async_client.beta.chat.completions.stream(
                     **payload
                 )
-                context_manager = response_stream
+                context_manager = _aenter_stream_with_open_timeout(
+                    response_stream,
+                    self.stream_chunk_timeout,
+                    model_name=self.model_name,
+                )
             else:
                 if self.include_response_headers or self._uses_gateway:
-                    raw_response = await self.async_client.with_raw_response.create(
-                        **payload
+                    raw_response = await _await_stream_open(
+                        self.async_client.with_raw_response.create(**payload),
+                        self.stream_chunk_timeout,
+                        model_name=self.model_name,
                     )
                     response = raw_response.parse()
                     if self.include_response_headers:
                         base_generation_info = {"headers": dict(raw_response.headers)}
                     _add_gateway_metadata(base_generation_info, raw_response)
                 else:
-                    response = await self.async_client.create(**payload)
+                    response = await _await_stream_open(
+                        self.async_client.create(**payload),
+                        self.stream_chunk_timeout,
+                        model_name=self.model_name,
+                    )
                 context_manager = response
             async with context_manager as response:
                 is_first_chunk = True
@@ -2948,10 +2975,9 @@ class BaseChatOpenAI(BaseChatModel):
             )
             raise ValueError(msg)
 
-        # Checked per chunk so streamed structured output still streams.
-        checked_parser = (
-            RunnableGenerator(_check_refusal, _acheck_refusal) | output_parser
-        )
+        # A single step (not `check | parser`) so that `prompt | model` stays a
+        # `prompt | model | parser` sequence, which LangSmith Prompt Hub relies on.
+        checked_parser = _RefusalCheckedParser(parser=output_parser)
 
         if include_raw:
             parser_assign = RunnablePassthrough.assign(
@@ -4584,6 +4610,96 @@ async def _acheck_refusal(
     async for message in messages:
         _raise_on_refusal(message)
         yield message
+
+
+class _RefusalCheckedParser(RunnableSerializable[BaseMessage, Any]):
+    """Run `parser` after raising `OpenAIRefusalError` on any refused message.
+
+    Messages are checked one chunk at a time, so streamed structured output
+    still streams. The parser is traced as its own run, as if it were piped
+    directly after the model.
+    """
+
+    parser: Runnable[Any, Any]
+    """The structured output parser to run on messages that were not refused."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    @property
+    @override
+    def InputType(self) -> Any:
+        return self.parser.InputType
+
+    @property
+    @override
+    def OutputType(self) -> Any:
+        return self.parser.OutputType
+
+    @override
+    def get_output_schema(
+        self, config: RunnableConfig | None = None
+    ) -> type[PydanticBaseModel]:
+        return self.parser.get_output_schema(config)
+
+    @property
+    @override
+    def config_specs(self) -> list[ConfigurableFieldSpec]:
+        return self.parser.config_specs
+
+    @override
+    def get_graph(self, config: RunnableConfig | None = None) -> Graph:
+        return self.parser.get_graph(config)
+
+    @override
+    def invoke(
+        self, input: BaseMessage, config: RunnableConfig | None = None, **kwargs: Any
+    ) -> Any:
+        _raise_on_refusal(input)
+        return self.parser.invoke(input, config, **kwargs)
+
+    @override
+    async def ainvoke(
+        self, input: BaseMessage, config: RunnableConfig | None = None, **kwargs: Any
+    ) -> Any:
+        _raise_on_refusal(input)
+        return await self.parser.ainvoke(input, config, **kwargs)
+
+    @override
+    def transform(
+        self,
+        input: Iterator[BaseMessage],
+        config: RunnableConfig | None = None,
+        **kwargs: Any,
+    ) -> Iterator[Any]:
+        yield from self.parser.transform(_check_refusal(input), config, **kwargs)
+
+    @override
+    async def atransform(
+        self,
+        input: AsyncIterator[BaseMessage],
+        config: RunnableConfig | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[Any]:
+        async for output in self.parser.atransform(
+            _acheck_refusal(input), config, **kwargs
+        ):
+            yield output
+
+    @override
+    def stream(
+        self, input: BaseMessage, config: RunnableConfig | None = None, **kwargs: Any
+    ) -> Iterator[Any]:
+        yield from self.transform(iter([input]), config, **kwargs)
+
+    @override
+    async def astream(
+        self, input: BaseMessage, config: RunnableConfig | None = None, **kwargs: Any
+    ) -> AsyncIterator[Any]:
+        async def _input() -> AsyncIterator[BaseMessage]:
+            yield input
+
+        async for output in self.atransform(_input(), config, **kwargs):
+            yield output
 
 
 class OpenAIRefusalError(ModelRefusalError):

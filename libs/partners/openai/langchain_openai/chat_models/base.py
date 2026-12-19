@@ -29,6 +29,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from json import JSONDecodeError
@@ -1030,6 +1031,37 @@ class BaseChatOpenAI(BaseChatModel):
     }
     ```
 
+    !!! note "Persistent reasoning"
+
+        Models that support
+        [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+        (beta) can keep working on a task until a deadline instead of using a
+        fixed effort. Leave `effort` unset and bind the hosted `clock` tool:
+
+        ```python
+        model = ChatOpenAI(
+            model="gpt-6.3-astra",
+            reasoning={"experimental": {"persistent": {"deadline": "24h"}}},
+        ).bind_tools([{"type": "clock"}, ...])
+        ```
+
+        Responses include `reasoning_deadline`, `current_time_reminder`,
+        `clock_call`, and `clock_call_output` content blocks. Keep them in the
+        message history so they are sent back on later requests. To renew the
+        deadline before the turn ends, follow the tool results with a
+        `HumanMessage` that contains only a `configuration_update` block:
+
+        ```python
+        HumanMessage(
+            [
+                {
+                    "type": "configuration_update",
+                    "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}},
+                }
+            ]
+        )
+        ```
+
     !!! version-added "Added in `langchain-openai` 0.3.24"
     """
 
@@ -1061,6 +1093,9 @@ class BaseChatOpenAI(BaseChatModel):
 
     _langsmith_gateway_headers: dict[str, str] | None = PrivateAttr(default=None)
     """Headers from `langsmith_gateway`, sent by the client but never serialized."""
+
+    _openai_api_default: bool = PrivateAttr(default=False)
+    """Whether requests go to OpenAI's own API with the default client."""
 
     default_query: Mapping[str, object] | None = None
 
@@ -1486,13 +1521,13 @@ class BaseChatOpenAI(BaseChatModel):
         if self._langsmith_gateway_headers is None:
             self._langsmith_gateway_headers = _gateway_headers()
 
-        # Enable stream_usage by default if using default base URL and client,
-        # or when the base URL was set by the LangSmith gateway (which proxies
-        # to OpenAI and supports streaming token usage).
-        if all(
+        # Treat the endpoint as OpenAI's own API if using default base URL and
+        # client, or when the base URL was set by the LangSmith gateway (which
+        # proxies to OpenAI). There, enable streaming token usage and require a
+        # finish signal by default.
+        self._openai_api_default = all(
             getattr(self, key, None) is None
             for key in (
-                "stream_usage",
                 "openai_proxy",
                 "client",
                 "root_client",
@@ -1504,7 +1539,8 @@ class BaseChatOpenAI(BaseChatModel):
         ) and (
             _base_url_from_gateway
             or (self.openai_api_base is None and "OPENAI_BASE_URL" not in os.environ)
-        ):
+        )
+        if self.stream_usage is None and self._openai_api_default:
             self.stream_usage = True
 
         # Resolve API key from SecretStr or Callable
@@ -1791,6 +1827,7 @@ class BaseChatOpenAI(BaseChatModel):
                 item_output_indices: dict[str, int] = {}
                 function_call_arguments: dict[str, str] = {}
                 function_call_indices: dict[str, int] = {}
+                custom_tool_calls: dict[str, _CustomToolCallState] = {}
                 for chunk in response:
                     metadata = headers if is_first_chunk else {}
                     (
@@ -1810,6 +1847,7 @@ class BaseChatOpenAI(BaseChatModel):
                         item_output_indices=item_output_indices,
                         function_call_arguments=function_call_arguments,
                         function_call_indices=function_call_indices,
+                        custom_tool_calls=custom_tool_calls,
                     )
                     if generation_chunk:
                         if is_first_chunk and base_generation_info:
@@ -1871,6 +1909,7 @@ class BaseChatOpenAI(BaseChatModel):
                 item_output_indices: dict[str, int] = {}
                 function_call_arguments: dict[str, str] = {}
                 function_call_indices: dict[str, int] = {}
+                custom_tool_calls: dict[str, _CustomToolCallState] = {}
                 async for chunk in _astream_with_chunk_timeout(
                     response,
                     self.stream_chunk_timeout,
@@ -1894,6 +1933,7 @@ class BaseChatOpenAI(BaseChatModel):
                         item_output_indices=item_output_indices,
                         function_call_arguments=function_call_arguments,
                         function_call_indices=function_call_indices,
+                        custom_tool_calls=custom_tool_calls,
                     )
                     if generation_chunk:
                         if is_first_chunk and base_generation_info:
@@ -2084,6 +2124,17 @@ class BaseChatOpenAI(BaseChatModel):
         _add_gateway_metadata(generation_info, raw_response)
         return self._create_chat_result(response, generation_info)
 
+    def _requires_finish_signal(self) -> bool:
+        """Require a finish signal by default only on OpenAI's own API.
+
+        OpenAI always ends a stream with a `finish_reason` (Chat Completions) or
+        a `response.completed` / `response.incomplete` event (Responses API).
+        OpenAI-compatible servers behind a custom `base_url` or client may not.
+        """
+        if self.require_finish_signal is not None:
+            return self.require_finish_signal
+        return self._openai_api_default
+
     def _use_responses_api(self, payload: dict) -> bool:
         if isinstance(self.use_responses_api, bool):
             return self.use_responses_api
@@ -2113,6 +2164,7 @@ class BaseChatOpenAI(BaseChatModel):
         messages = self._convert_input(input_).to_messages()
         if stop is not None:
             kwargs["stop"] = stop
+        default_strict_off = not kwargs.pop(_LEAVE_STRICT_UNSET_KWARG, False)
 
         payload = {**self._default_params, **kwargs}
 
@@ -2122,9 +2174,13 @@ class BaseChatOpenAI(BaseChatModel):
                 payload_to_use = last_messages if previous_response_id else messages
                 if previous_response_id:
                     payload["previous_response_id"] = previous_response_id
-                payload = _construct_responses_api_payload(payload_to_use, payload)
+                payload = _construct_responses_api_payload(
+                    payload_to_use, payload, default_strict_off=default_strict_off
+                )
             else:
-                payload = _construct_responses_api_payload(messages, payload)
+                payload = _construct_responses_api_payload(
+                    messages, payload, default_strict_off=default_strict_off
+                )
         else:
             payload["messages"] = [
                 _convert_message_to_dict(_convert_from_v1_to_chat_completions(m))
@@ -2640,7 +2696,10 @@ class BaseChatOpenAI(BaseChatModel):
                 provided in the tool definition. The input schema will also be validated according to the
                 [supported schemas](https://platform.openai.com/docs/guides/structured-outputs/supported-schemas?api-mode=responses#supported-schemas).
                 If `False`, input schema will not be validated and model output will not
-                be validated. If `None`, `strict` argument will not be passed to the model.
+                be validated. If `None`, `strict` is not passed to the Chat Completions
+                API, and the Responses API gets `strict: False`. The Responses API
+                otherwise converts tools to strict mode, which makes every parameter
+                required, so the model invents values for optional parameters.
             parallel_tool_calls: Set to `False` to disable parallel tool use.
                 Defaults to `None` (no specification, which allows parallel tool use).
             response_format: Optional schema to format model response. If provided
@@ -2788,7 +2847,9 @@ class BaseChatOpenAI(BaseChatModel):
                     Input schema will not be validated and model output will not be
                     validated.
                 - `None`:
-                    `strict` argument will not be passed to the model.
+                    `strict` argument will not be passed to the model. With
+                    `method='function_calling'` on the Responses API, OpenAI
+                    then applies strict mode to the tool by default.
 
             tools:
                 A list of tool-like objects to bind to the chat model. Requires that:
@@ -2912,6 +2973,8 @@ class BaseChatOpenAI(BaseChatModel):
                     **kwargs,
                 }
             )
+            if strict is None:
+                bind_kwargs[_LEAVE_STRICT_UNSET_KWARG] = True
 
             llm = self.bind_tools([schema], **bind_kwargs)
             if is_pydantic_schema:
@@ -4050,7 +4113,9 @@ class ChatOpenAI(BaseChatOpenAI):  # type: ignore[override]
                     Input schema will not be validated and model output will not be
                     validated.
                 - `None`:
-                    `strict` argument will not be passed to the model.
+                    `strict` argument will not be passed to the model. With
+                    `method='function_calling'` on the Responses API, OpenAI
+                    then applies strict mode to the tool by default.
 
                 If schema is specified via `TypedDict` or JSON schema, `strict` is not
                 enabled by default. Pass `strict=True` to enable it.
@@ -4857,8 +4922,30 @@ def _get_last_messages(
     return messages, None
 
 
+_LEAVE_STRICT_UNSET_KWARG = "_leave_strict_unset"
+"""Private kwarg that turns off `_default_strict_off` for one request.
+
+`with_structured_output(method="function_calling")` sets it when `strict` is
+`None`, so its tool keeps the Responses API's implicit strict mode: the output
+is still checked against the schema, as it was before `strict: False` became the
+default. Popped in `_get_request_payload` before the payload reaches the SDK.
+"""
+
+
+def _default_strict_off(tool: dict) -> dict:
+    """Send a Responses function tool with `strict: False` unless it sets `strict`.
+
+    The Responses API converts a function tool sent without `strict` to strict mode,
+    which makes every parameter required: the model then fills in optional parameters
+    it would have left out, inventing a value (often `""`) for one with no default.
+    """
+    if tool.get("strict") is not None:
+        return tool
+    return {**tool, "strict": False}
+
+
 def _construct_responses_api_payload(
-    messages: Sequence[BaseMessage], payload: dict
+    messages: Sequence[BaseMessage], payload: dict, *, default_strict_off: bool = True
 ) -> dict:
     # Rename legacy parameters
     for legacy_token_param in ["max_tokens", "max_completion_tokens"]:
@@ -4891,7 +4978,16 @@ def _construct_responses_api_payload(
             # responses api: {"type": "function", "name": "...", "description": "...", "parameters": {...}, "strict": ...}  # noqa: E501
             if tool["type"] == "function" and "function" in tool:
                 extra = {k: v for k, v in tool.items() if k not in ("type", "function")}
-                new_tools.append({"type": "function", **tool["function"], **extra})
+                function_tool = {"type": "function", **tool["function"], **extra}
+                new_tools.append(
+                    _default_strict_off(function_tool)
+                    if default_strict_off
+                    else function_tool
+                )
+            elif tool["type"] == "function":
+                new_tools.append(
+                    _default_strict_off(tool) if default_strict_off else tool
+                )
             else:
                 if tool["type"] == "image_generation":
                     # Handle partial images (not yet supported)
@@ -5268,6 +5364,10 @@ def _construct_responses_api_input(
                             "tool_search_output",
                             "apply_patch_call",
                             "apply_patch_call_output",
+                            "reasoning_deadline",
+                            "current_time_reminder",
+                            "clock_call",
+                            "clock_call_output",
                         ):
                             input_.append(_pop_index_and_sub_index(block))
                         elif block_type == "image_generation_call":
@@ -5520,6 +5620,10 @@ def _construct_lc_result_from_responses_api(
             "tool_search_output",
             "apply_patch_call",
             "apply_patch_call_output",
+            "reasoning_deadline",
+            "current_time_reminder",
+            "clock_call",
+            "clock_call_output",
         ):
             content_blocks.append(output.model_dump(exclude_none=True, mode="json"))
 
@@ -5705,6 +5809,14 @@ def _remaining_function_call_arguments(
     return arguments[len(streamed) :]
 
 
+@dataclass
+class _CustomToolCallState:
+    index: int
+    input: str
+    emitted_fields: set[str]
+    closed: bool = False
+
+
 def _convert_responses_chunk_to_generation_chunk(
     chunk: Any,
     current_index: int,  # index in content
@@ -5717,6 +5829,7 @@ def _convert_responses_chunk_to_generation_chunk(
     item_output_indices: dict[str, int] | None = None,  # item id -> `output_index`
     function_call_arguments: dict[str, str] | None = None,  # item id -> args so far
     function_call_indices: dict[str, int] | None = None,
+    custom_tool_calls: dict[str, _CustomToolCallState] | None = None,
 ) -> tuple[int, int, int, ChatGenerationChunk | None]:
     # After several built-in tool calls the API can report a later `output_index` on
     # an item's `done` events than on its `added` event. Pin each item to the first
@@ -5783,6 +5896,21 @@ def _convert_responses_chunk_to_generation_chunk(
         _advance(output_index)
         return current_index
 
+    def _custom_tool_call_state(
+        item_id: str, output_index: int
+    ) -> tuple[int, _CustomToolCallState | None]:
+        if custom_tool_calls is not None and item_id in custom_tool_calls:
+            state = custom_tool_calls[item_id]
+            return state.index, state
+        _advance(output_index)
+        if custom_tool_calls is not None:
+            state = _CustomToolCallState(
+                index=current_index, input="", emitted_fields=set()
+            )
+            custom_tool_calls[item_id] = state
+            return current_index, state
+        return current_index, None
+
     if output_version is None:
         # Sentinel value of None lets us know if output_version is set explicitly.
         # Explicitly setting `output_version="responses/v1"` separately enables the
@@ -5806,6 +5934,48 @@ def _convert_responses_chunk_to_generation_chunk(
             content.append(
                 {"type": "function_call", "arguments": remaining, "index": index}
             )
+
+    def _finish_custom_tool_call(
+        state: _CustomToolCallState | None,
+        full_input: str,
+        index: int,
+        *,
+        close: bool,
+        item: Any = None,
+    ) -> None:
+        full_input = full_input or ""
+        remaining = ""
+        if state is not None and full_input.startswith(state.input):
+            remaining = full_input[len(state.input) :]
+            state.input = full_input
+        closing = '"}' if close and state is not None and not state.closed else ""
+        if closing and state is not None:
+            state.closed = True
+        if remaining:
+            content.append(
+                {"type": "custom_tool_call", "input": remaining, "index": index}
+            )
+        if remaining or closing:
+            tool_call_chunks.append(
+                {
+                    "type": "tool_call_chunk",
+                    "args": json.dumps(remaining)[1:-1] + closing,
+                    "index": index,
+                }
+            )
+        if item is not None and state is not None:
+            final_fields = {
+                k: v
+                for k, v in item.model_dump(
+                    exclude_none=True, mode="json", by_alias=True
+                ).items()
+                if k not in state.emitted_fields and k != "input"
+            }
+            if final_fields:
+                state.emitted_fields.update(final_fields)
+                content.append(
+                    {"type": "custom_tool_call", "index": index, **final_fields}
+                )
 
     additional_kwargs: dict = {}
     response_metadata = metadata or {}
@@ -5864,11 +6034,29 @@ def _convert_responses_chunk_to_generation_chunk(
         raise ValueError(error_msg)
     elif chunk.type in ("response.completed", "response.incomplete"):
         response = _coerce_chunk_response(chunk.response)
-        if function_call_indices is not None:
+        if function_call_indices is not None or custom_tool_calls is not None:
             for item in response.output:
-                if item.type == "function_call" and item.id in function_call_indices:
+                if (
+                    item.type == "function_call"
+                    and function_call_indices is not None
+                    and item.id in function_call_indices
+                ):
                     _append_function_call_arguments(
                         item.id, item.arguments, function_call_indices[item.id]
+                    )
+                elif (
+                    item.type == "custom_tool_call"
+                    and custom_tool_calls is not None
+                    and item.id in custom_tool_calls
+                ):
+                    state = custom_tool_calls[item.id]
+                    _finish_custom_tool_call(
+                        state,
+                        item.input,
+                        state.index,
+                        close=chunk.type == "response.completed"
+                        and getattr(item, "status", None) != "incomplete",
+                        item=item,
                     )
         msg = cast(
             AIMessage,
@@ -5960,28 +6148,93 @@ def _convert_responses_chunk_to_generation_chunk(
         "tool_search_output",
         "apply_patch_call",
         "apply_patch_call_output",
+        "reasoning_deadline",
+        "current_time_reminder",
+        "clock_call",
+        "clock_call_output",
     ):
         _advance(chunk.output_index)
         tool_output = chunk.item.model_dump(exclude_none=True, mode="json")
         tool_output["index"] = current_index
         content.append(tool_output)
     elif (
-        chunk.type == "response.output_item.done"
+        chunk.type == "response.output_item.added"
         and chunk.item.type == "custom_tool_call"
     ):
         _advance(chunk.output_index)
-        tool_output = chunk.item.model_dump(exclude_none=True, mode="json")
-        tool_output["index"] = current_index
-        content.append(tool_output)
+        initial_input = chunk.item.input or ""
+        custom_call_content = chunk.item.model_dump(
+            exclude_none=True, mode="json", by_alias=True
+        )
+        custom_call_content.pop("status", None)
+        custom_call_content["input"] = initial_input
+        custom_call_content["index"] = current_index
+        if chunk.item.id is not None and custom_tool_calls is not None:
+            custom_tool_calls[chunk.item.id] = _CustomToolCallState(
+                index=current_index,
+                input=initial_input,
+                emitted_fields=set(custom_call_content),
+            )
         tool_call_chunks.append(
             {
                 "type": "tool_call_chunk",
                 "name": chunk.item.name,
-                "args": json.dumps({"__arg1": chunk.item.input}),
+                "args": '{"__arg1": "' + json.dumps(initial_input)[1:-1],
                 "id": chunk.item.call_id,
                 "index": current_index,
             }
         )
+        content.append(custom_call_content)
+    elif (
+        chunk.type == "response.output_item.done"
+        and chunk.item.type == "custom_tool_call"
+    ):
+        if (
+            custom_tool_calls is not None
+            and chunk.item.id is not None
+            and chunk.item.id in custom_tool_calls
+        ):
+            state = custom_tool_calls[chunk.item.id]
+            _finish_custom_tool_call(
+                state,
+                chunk.item.input,
+                state.index,
+                close=getattr(chunk.item, "status", None) != "incomplete",
+                item=chunk.item,
+            )
+        else:
+            _advance(chunk.output_index)
+            tool_output = chunk.item.model_dump(
+                exclude_none=True, mode="json", by_alias=True
+            )
+            tool_output["index"] = current_index
+            content.append(tool_output)
+            tool_call_chunks.append(
+                {
+                    "type": "tool_call_chunk",
+                    "name": chunk.item.name,
+                    "args": json.dumps({"__arg1": chunk.item.input}),
+                    "id": chunk.item.call_id,
+                    "index": current_index,
+                }
+            )
+    elif chunk.type == "response.custom_tool_call_input.delta":
+        index, call_state = _custom_tool_call_state(chunk.item_id, chunk.output_index)
+        if call_state is not None:
+            call_state.input += chunk.delta
+        tool_call_chunks.append(
+            {
+                "type": "tool_call_chunk",
+                "args": json.dumps(chunk.delta)[1:-1],
+                "index": index,
+            }
+        )
+        content.append(
+            {"type": "custom_tool_call", "input": chunk.delta, "index": index}
+        )
+    elif chunk.type == "response.custom_tool_call_input.done":
+        index, call_state = _custom_tool_call_state(chunk.item_id, chunk.output_index)
+        _finish_custom_tool_call(call_state, chunk.input, index, close=True)
     elif chunk.type == "response.function_call_arguments.delta":
         index = _function_call_index(chunk.item_id, chunk.output_index)
         if function_call_arguments is not None:
@@ -6060,7 +6313,11 @@ def _convert_responses_chunk_to_generation_chunk(
 
     if (
         chunk.type
-        in ("response.function_call_arguments.done", "response.output_item.done")
+        in (
+            "response.function_call_arguments.done",
+            "response.custom_tool_call_input.done",
+            "response.output_item.done",
+        )
         and not content
         and not tool_call_chunks
     ):
